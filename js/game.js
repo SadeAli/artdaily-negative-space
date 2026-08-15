@@ -170,15 +170,32 @@
      while an honest trace, whose error is symmetric, is unaffected.
      Nearest is measured point→opposite *path* (segments, not samples)
      so a trace scores on accuracy, not on how many pointermove events
-     the player's device happened to emit. */
-  function chamferStrokes(strokes, truthPts, bridgeGap) {
+     the player's device happened to emit.
+
+     Both directions are RETURNED, not just the max, because they are
+     two different mistakes and the reveal has to be able to name which
+     one was made: ink→truth high is "your line is off the edge", truth
+     →ink high is "part of the edge was never traced". The score still
+     uses only the worse of them, exactly as before. */
+  function chamferParts(strokes, truthPts, bridgeGap) {
     var pPts = decimate(flattenStrokes(strokes), MAX_SCORED_POINTS);
-    if (!pPts.length || truthPts.length < 2) return Infinity;
+    if (!pPts.length || truthPts.length < 2) {
+      return { ink: Infinity, truth: Infinity, worst: Infinity, perTruth: [] };
+    }
     var joined = bridgeStrokes(strokes, bridgeGap);
-    var sumA = 0, sumB = 0, i;
+    var sumA = 0, sumB = 0, i, d, per = [];
     for (i = 0; i < pPts.length; i++) sumA += distToClosedPath(pPts[i], truthPts);
-    for (i = 0; i < truthPts.length; i++) sumB += distToStrokes(truthPts[i], joined);
-    return Math.max(sumA / pPts.length, sumB / truthPts.length);
+    for (i = 0; i < truthPts.length; i++) {
+      d = distToStrokes(truthPts[i], joined);
+      per.push(d);
+      sumB += d;
+    }
+    var ink = sumA / pPts.length, truth = sumB / truthPts.length;
+    return { ink: ink, truth: truth, worst: Math.max(ink, truth), perTruth: per };
+  }
+
+  function chamferStrokes(strokes, truthPts, bridgeGap) {
+    return chamferParts(strokes, truthPts, bridgeGap).worst;
   }
 
   /* The mean chamfer at which the item scores zero, in px: 9% of the
@@ -193,17 +210,85 @@
   }
 
   /* No translation forgiveness — the gap has a place. Takes the stroke
-     ARRAY, not a flat point list. */
-  function gapScore(strokes, truthPts, floorPx, slopPx, bridgeGap) {
-    if (!strokes || !strokes.length || !truthPts || truthPts.length < 2) return 0;
+     ARRAY, not a flat point list. Returns the score AND the two error
+     directions plus the stretches of the true edge the trace never
+     reached, so the reveal can show and name the delta instead of
+     flashing a bare number. Score is byte-for-byte the old formula. */
+  function gapDetail(strokes, truthPts, floorPx, slopPx, bridgeGap) {
+    var blank = { score: 0, ink: Infinity, truth: Infinity, worst: Infinity, zero: 0, missRuns: [] };
+    if (!strokes || !strokes.length || !truthPts || truthPts.length < 2) return blank;
     var diag = bboxDiag(truthPts);
-    if (!(diag > 0)) return 0;
-    var d = chamferStrokes(strokes, truthPts, bridgeGap);
-    if (!isFinite(d)) return 0;
-    d = Math.max(0, d - NOISE_FLOOR * diag);
+    if (!(diag > 0)) return blank;
+    var parts = chamferParts(strokes, truthPts, bridgeGap);
+    if (!isFinite(parts.worst)) return blank;
     var zero = gapZeroPx(diag, floorPx, slopPx);
-    if (!(zero > 0)) return 0;
-    return 100 * clamp01(1 - d / zero);
+    if (!(zero > 0)) return blank;
+    var d = Math.max(0, parts.worst - NOISE_FLOOR * diag);
+    return {
+      score: 100 * clamp01(1 - d / zero),
+      ink: parts.ink,
+      truth: parts.truth,
+      worst: parts.worst,
+      zero: zero,
+      missRuns: missRuns(parts.perTruth, zero)
+    };
+  }
+
+  function gapScore(strokes, truthPts, floorPx, slopPx, bridgeGap) {
+    return gapDetail(strokes, truthPts, floorPx, slopPx, bridgeGap).score;
+  }
+
+  /* Contiguous [from,to] index runs of the true edge that sit further
+     from the player's ink than the whole scoring window — i.e. the
+     stretches the trace genuinely never went near. The truth is a
+     CLOSED loop, so a run spanning index 0 is joined up rather than
+     reported as two. Runs shorter than 3 samples are sampling noise. */
+  function missRuns(perTruth, zero) {
+    var n = perTruth ? perTruth.length : 0, runs = [], i, start = -1;
+    if (!n || !(zero > 0)) return runs;
+    for (i = 0; i < n; i++) {
+      if (perTruth[i] > zero) {
+        if (start < 0) start = i;
+      } else if (start >= 0) {
+        runs.push([start, i - 1]);
+        start = -1;
+      }
+    }
+    if (start >= 0) runs.push([start, n - 1]);
+    /* wrap: a run ending at the last sample continues into one starting at 0 */
+    if (runs.length > 1 && runs[0][0] === 0 && runs[runs.length - 1][1] === n - 1) {
+      runs[0][0] = runs[runs.length - 1][0] - n;
+      runs.pop();
+    }
+    var out = [];
+    for (i = 0; i < runs.length; i++) if (runs[i][1] - runs[i][0] >= 2) out.push(runs[i]);
+    return out;
+  }
+
+  /* The delta, in words. A number on its own teaches nothing: the two
+     chamfer directions are two different mistakes and the player has to
+     be told which one they made before they can fix it. */
+  function gapVerdict(det) {
+    if (!det || !isFinite(det.worst) || !(det.zero > 0)) {
+      return 'nothing to compare — trace right round the trapped paper.';
+    }
+    if (det.score >= 85) return 'right on the edge — you read the space, not the objects.';
+    var missed = det.truth > det.ink * 1.25;
+    var strayed = det.ink > det.truth * 1.25;
+    if (missed) {
+      return det.missRuns.length
+        ? 'you left part of the edge untraced — the thick stretches are where your line never went.'
+        : 'you traced most of it but stopped short — go the whole way round.';
+    }
+    if (strayed) return 'your line drifted off the space — follow where the paper meets the black.';
+    /* Both directions equally bad AND both large is not "the right shape
+       slightly misplaced" — a scribble balled up inside the gap lands
+       here, and telling that player their shape was right is a lie the
+       score is already contradicting. */
+    if (det.score < 25) {
+      return 'that is not the edge yet — trace where the paper meets the black, right the way round.';
+    }
+    return 'the right shape, sitting off the edge — trust the paper, not the objects.';
   }
 
   function roundScore(scores) {
@@ -491,6 +576,36 @@
     ctx.stroke();
   }
 
+  /* Fat overlay on the stretches of the true edge the trace missed.
+     Runs index into item.truth (the dense closed sampling), and a run
+     may start at a negative index because the loop wraps — walk it
+     modulo the sample count rather than clamping, or a miss straddling
+     the seam would be drawn as a chord straight across the gap. */
+  function drawMissRuns(c, runs) {
+    var t = item.truth, n = t.length, r, i, k, p;
+    if (!n) return;
+    for (r = 0; r < runs.length; r++) {
+      ctx.strokeStyle = c.card;
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      for (i = runs[r][0]; i <= runs[r][1]; i++) {
+        k = ((i % n) + n) % n;
+        p = t[k];
+        if (i === runs[r][0]) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = c.accent;
+      ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      for (i = runs[r][0]; i <= runs[r][1]; i++) {
+        k = ((i % n) + n) % n;
+        p = t[k];
+        if (i === runs[r][0]) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    }
+  }
+
   function pulseAlpha(t) {
     if (REDUCED_MOTION) return 0.35; /* steady wash, same duration */
     var s = Math.sin(Math.PI * t / (PULSE_MS / 2));
@@ -556,6 +671,12 @@
       ctx.beginPath();
       pathPoly(item.poly);
       ctx.stroke();
+      /* …and the stretches the trace never reached, drawn FAT on top of
+         it. This is the whole delta made visible: thin edge = you were
+         there, thick edge = you were not. The hint names it in words. */
+      if (revealing.missRuns && revealing.missRuns.length) {
+        drawMissRuns(c, revealing.missRuns);
+      }
       ctx.restore();
       /* item score flashed at the gap */
       var label = String(revealing.score);
@@ -725,10 +846,14 @@
     }
     if (totalPoints() < MIN_DONE_POINTS) { updateControls(); draw(); return; }
     pulsing = null;
-    var sc = gapScore(strokes, item.truth, floorPx(), slopPx(), bridgePx(bboxDiag(item.truth)));
-    itemScores.push(sc);
-    revealing = { score: Math.round(sc) };
-    hint.textContent = itemLabel() + ' — ' + revealing.score + '. the tinted shape is the true space; the coloured outline is its real edge.';
+    var det = gapDetail(strokes, item.truth, floorPx(), slopPx(), bridgePx(bboxDiag(item.truth)));
+    itemScores.push(det.score);
+    revealing = { score: Math.round(det.score), missRuns: det.missRuns };
+    /* The verdict is what earns its place every time. The legend only
+       teaches once — repeating it on every item pushed the hint to four
+       lines on a phone and reflowed the sheet under the reveal. */
+    hint.textContent = itemLabel() + ' — ' + revealing.score + ' · ' + gapVerdict(det) +
+      (itemIdx === 0 ? ' the tinted shape is the true space; the coloured outline is its real edge.' : '');
     if (itemScores.length >= ITEMS_PER_ROUND) {
       /* the round is complete NOW — report before the reveal plays out,
          so "new round" (or the embed player closing) mid-reveal can
