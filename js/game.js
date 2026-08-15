@@ -706,6 +706,12 @@
   }
   canvas.addEventListener('pointercancel', cancelStroke);
   window.addEventListener('pointercancel', cancelStroke);
+  /* iOS can drop the capture with NO pointerup and NO pointercancel. Without
+     this the trace never ends: drawingNow stays true, every later press is
+     refused by the pen-takeover guard, and the item can never be traced or
+     finished. lostpointercapture always fires on the capturing element, and
+     after a normal pointerup it is a no-op (drawingNow is already false). */
+  canvas.addEventListener('lostpointercapture', cancelStroke);
 
   /* ---- item flow ---- */
   function onDone() {
