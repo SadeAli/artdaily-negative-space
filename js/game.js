@@ -1,0 +1,719 @@
+/* ============================================================
+   game.js — Negative Space: trace the trapped paper, not the
+   objects. Each item builds the gap polygon FIRST (a smooth
+   star-shaped blob — exact ground truth), then arranges 2–3 bold
+   solid silhouettes around it and punches the gap out, so the
+   negative space is literal paper. The gap breathes twice in an
+   accent wash, goes silent, and the player traces its outline
+   directly on the drawing. Scoring is a pure symmetric chamfer
+   between their strokes and the dense-sampled true boundary,
+   measured point→path and combined by the WORSE direction so
+   neither scribbling the gap full nor tracing half of it pays —
+   the pure functions sit at the top, unit-testable without a
+   canvas. Round = mean of 3 items, slimmer gaps later.
+   ============================================================ */
+(function () {
+  'use strict';
+
+  var SLUG = 'negative-space';
+  var ITEMS_PER_ROUND = 3;
+  var GAP_STEPS = 64;        /* raw gap polygon resolution */
+  var TRUTH_SAMPLES = 220;   /* dense, evenly spaced boundary samples */
+  var MIN_DONE_POINTS = 20;  /* "done ✓" enables at this many points */
+  var MIN_STROKE_POINTS = 3; /* shorter = accidental tap, ignored */
+  var MAX_SCORED_POINTS = 600;
+  var FALLOFF = 0.09;        /* chamfer / diag that scores zero */
+  var NOISE_FLOOR = 0.004;   /* sampling-noise allowance so a dead-on
+                                trace can genuinely reach 100 */
+  var PULSE_MS = 1200;       /* two breaths of the gap wash */
+  var REVEAL_MS = 1700;
+
+  /* ============================================================
+     Pure scoring — geometry in, 0–100 out. No canvas, no DOM.
+     ============================================================ */
+  function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+
+  function bboxDiag(pts) {
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, i, p;
+    for (i = 0; i < pts.length; i++) {
+      p = pts[i];
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return Math.hypot(maxX - minX, maxY - minY);
+  }
+
+  function flattenStrokes(strokes) {
+    var out = [], s, i;
+    for (s = 0; s < strokes.length; s++) {
+      for (i = 0; i < strokes[s].length; i++) out.push(strokes[s][i]);
+    }
+    return out;
+  }
+
+  function distSqToSegment(p, a, b) {
+    var vx = b.x - a.x, vy = b.y - a.y;
+    var wx = p.x - a.x, wy = p.y - a.y;
+    var len = vx * vx + vy * vy;
+    var t = len === 0 ? 0 : clamp01((wx * vx + wy * vy) / len);
+    var dx = wx - t * vx, dy = wy - t * vy;
+    return dx * dx + dy * dy;
+  }
+
+  /* The truth is a closed loop, so the wrap-around segment counts. */
+  function distToClosedPath(p, path) {
+    var best = Infinity, n = path.length, i, d;
+    for (i = 0; i < n; i++) {
+      d = distSqToSegment(p, path[i], path[(i + 1) % n]);
+      if (d < best) best = d;
+    }
+    return Math.sqrt(best);
+  }
+
+  /* The player's strokes are OPEN polylines and must stay separate —
+     joining them would invent a segment across the lift between two
+     strokes and forgive whatever the gap between them missed. */
+  function distToStrokes(p, strokes) {
+    var best = Infinity, s, i, st, d, dx, dy;
+    for (s = 0; s < strokes.length; s++) {
+      st = strokes[s];
+      if (st.length === 1) {
+        dx = p.x - st[0].x; dy = p.y - st[0].y;
+        d = dx * dx + dy * dy;
+        if (d < best) best = d;
+        continue;
+      }
+      for (i = 0; i + 1 < st.length; i++) {
+        d = distSqToSegment(p, st[i], st[i + 1]);
+        if (d < best) best = d;
+      }
+    }
+    return Math.sqrt(best);
+  }
+
+  function decimate(pts, maxN) {
+    if (pts.length <= maxN) return pts;
+    var out = [], step = pts.length / maxN, i;
+    for (i = 0; i < maxN; i++) out.push(pts[Math.floor(i * step)]);
+    return out;
+  }
+
+  /* Symmetric chamfer: theirs → truth punishes stray marks, truth →
+     theirs punishes missing sections — combined by taking the WORSE
+     direction. Averaging the two would half-forgive both classic
+     cheeses: scribbling the gap full of ink zeroes the truth→ink term
+     (and scored ~43 with no boundary at all), and tracing only half
+     the outline zeroes the ink→truth term. The max keeps both near 0
+     while an honest trace, whose error is symmetric, is unaffected.
+     Nearest is measured point→opposite *path* (segments, not samples)
+     so a trace scores on accuracy, not on how many pointermove events
+     the player's device happened to emit. */
+  function chamferStrokes(strokes, truthPts) {
+    var pPts = decimate(flattenStrokes(strokes), MAX_SCORED_POINTS);
+    if (!pPts.length || truthPts.length < 2) return Infinity;
+    var sumA = 0, sumB = 0, i;
+    for (i = 0; i < pPts.length; i++) sumA += distToClosedPath(pPts[i], truthPts);
+    for (i = 0; i < truthPts.length; i++) sumB += distToStrokes(truthPts[i], strokes);
+    return Math.max(sumA / pPts.length, sumB / truthPts.length);
+  }
+
+  /* Chamfer normalized by the gap's bounding diagonal (no translation
+     forgiveness — the gap has a place); 9% of the diagonal scores 0.
+     Takes the stroke ARRAY, not a flat point list. */
+  function gapScore(strokes, truthPts) {
+    if (!strokes || !strokes.length || !truthPts || truthPts.length < 2) return 0;
+    var diag = bboxDiag(truthPts);
+    if (diag <= 0) return 0;
+    var d = chamferStrokes(strokes, truthPts) / diag;
+    if (!isFinite(d)) return 0;
+    d = Math.max(0, d - NOISE_FLOOR);
+    return 100 * clamp01(1 - d / FALLOFF);
+  }
+
+  function roundScore(scores) {
+    if (!scores.length) return 0;
+    var sum = 0, i;
+    for (i = 0; i < scores.length; i++) sum += scores[i];
+    return sum / scores.length;
+  }
+
+  /* ============================================================
+     Pure geometry — gap construction (no random, no canvas).
+     ============================================================ */
+  /* Smooth closed blob around the origin: base radius modulated by two
+     low harmonics, scaled anisotropically, then rotated. Star-shaped
+     about the origin by construction, so a ring with inner radius ≤
+     min-radius always encloses it cleanly. */
+  function makeGapPoly(base, a2, ph2, a3, ph3, sx, sy, rot, steps) {
+    var pts = [], cr = Math.cos(rot), sr = Math.sin(rot), i, th, r, x, y;
+    for (i = 0; i < steps; i++) {
+      th = (i / steps) * Math.PI * 2;
+      r = base * (1 + a2 * Math.cos(2 * th + ph2) + a3 * Math.cos(3 * th + ph3));
+      x = Math.cos(th) * r * sx;
+      y = Math.sin(th) * r * sy;
+      pts.push({ x: x * cr - y * sr, y: x * sr + y * cr });
+    }
+    return pts;
+  }
+
+  /* Even arc-length resampling of a closed polygon. */
+  function resampleClosed(pts, n) {
+    var m = pts.length, segs = [], per = 0, i, a, b;
+    for (i = 0; i < m; i++) {
+      a = pts[i];
+      b = pts[(i + 1) % m];
+      segs.push(Math.hypot(b.x - a.x, b.y - a.y));
+      per += segs[i];
+    }
+    if (per === 0) return pts.slice();
+    var out = [], step = per / n, si = 0, acc = 0, target, t, k;
+    for (k = 0; k < n; k++) {
+      target = k * step;
+      while (si < m - 1 && acc + segs[si] < target) { acc += segs[si]; si += 1; }
+      a = pts[si];
+      b = pts[(si + 1) % m];
+      t = segs[si] > 0 ? (target - acc) / segs[si] : 0;
+      out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+    return out;
+  }
+
+  function polyRadius(pts) {
+    var mx = 0, mn = Infinity, i, d;
+    for (i = 0; i < pts.length; i++) {
+      d = Math.hypot(pts[i].x, pts[i].y);
+      if (d > mx) mx = d;
+      if (d < mn) mn = d;
+    }
+    return { max: mx, min: mn };
+  }
+
+  function movePoly(pts, s, dx, dy) {
+    var out = [], i;
+    for (i = 0; i < pts.length; i++) out.push({ x: pts[i].x * s + dx, y: pts[i].y * s + dy });
+    return out;
+  }
+
+  /* ============================================================
+     Canvas / DOM from here down.
+     ============================================================ */
+  var canvas = document.getElementById('gameCanvas');
+  var ctx = canvas.getContext('2d');
+  var hint = document.getElementById('hint');
+  var toast = document.getElementById('toast');
+  var hudRound = document.getElementById('hudRound');
+  var hudScore = document.getElementById('hudScore');
+  var hudBest = document.getElementById('hudBest');
+  var btnDone = document.getElementById('btnDone');
+  var btnClear = document.getElementById('btnClear');
+
+  ArtDaily.init({ slug: SLUG });
+
+  var REDUCED_MOTION = false;
+  try { REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+
+  /* ---- theme-aware inks (re-read on every repaint) ---- */
+  function inks() {
+    var cs = getComputedStyle(document.documentElement);
+    return {
+      ink: cs.getPropertyValue('--ink').trim(),
+      muted: cs.getPropertyValue('--muted').trim(),
+      card: cs.getPropertyValue('--card').trim(),
+      accent: cs.getPropertyValue('--game-accent').trim() || cs.getPropertyValue('--sky').trim(),
+    };
+  }
+
+  /* ---- crisp canvas at any devicePixelRatio; height tracks width ---- */
+  var W = 0, H = 0;
+  function fitCanvas() {
+    var rect = canvas.getBoundingClientRect();
+    W = Math.max(1, Math.round(rect.width));
+    H = Math.round(W * 0.62);
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  /* ---- round state ---- */
+  var round = 0, itemIdx = 0, itemScores = [], item = null, playing = false;
+  var strokes = [], cur = [], drawingNow = false, activePtr = null;
+  var revealing = null, revealTimer = null, pulsing = null, roundResult = null;
+
+  function rand(lo, hi) { return lo + Math.random() * (hi - lo); }
+  function randIn(lo, hi) { return hi <= lo ? (lo + hi) / 2 : rand(lo, hi); }
+  function itemLabel() { return 'space ' + (itemIdx + 1) + ' of ' + ITEMS_PER_ROUND; }
+
+  /* ---- composition builders: gap first, silhouettes around it ----
+     Every silhouette set union-covers a disk of radius D around the
+     gap center (the shapes fuse into one mass near the gap — like
+     objects touching in a still life), then the gap is punched out,
+     so the enclosed paper region is exactly the ground truth. */
+  function makeItem(idx) {
+    var m = 14;
+    var pad = Math.max(16, 0.045 * W);
+    var gh = Math.max(10, 0.035 * H); /* ground-bar height */
+    var vocab, base, a2, a3, sx, sy, rot;
+
+    if (idx === 0) {          /* fat, obvious, roundish gap */
+      vocab = 'mug';
+      base = H * rand(0.17, 0.20); a2 = rand(0.04, 0.09); a3 = rand(0.03, 0.07);
+      sx = 1; sy = rand(0.88, 1.04); rot = rand(0, Math.PI);
+    } else if (idx === 1) {   /* lumpier, slightly squashed */
+      vocab = Math.random() < 0.5 ? 'arch' : 'ring';
+      base = H * rand(0.14, 0.17); a2 = rand(0.08, 0.14); a3 = rand(0.05, 0.10);
+      sx = rand(1.0, 1.2); sy = rand(0.72, 0.92); rot = rand(0, Math.PI);
+    } else {                  /* sliver between leaning forms */
+      vocab = 'slabs';
+      base = H * rand(0.15, 0.18); a2 = rand(0.02, 0.05); a3 = rand(0.05, 0.09);
+      sx = rand(0.34, 0.44); sy = rand(1.2, 1.45); rot = rand(-0.35, 0.35);
+    }
+
+    var poly = makeGapPoly(base, a2, rand(0, 6.283), a3, rand(0, 6.283), sx, sy, rot, GAP_STEPS);
+    var rad = polyRadius(poly);
+    var maxRc = 0.42 * H - pad;
+    var scale = rad.max > maxRc ? maxRc / rad.max : 1;
+    var Rc = rad.max * scale;       /* outermost gap radius */
+    var Rmin = rad.min * scale;     /* innermost gap radius */
+    var D = Rc + pad;               /* silhouettes must cover this disk */
+    var g = { x: W / 2, y: H / 2 };
+    var shapes = [];
+    var i, ux, uy, lean, cxx, cyy, gy;
+
+    if (vocab === 'mug') {
+      /* the gap is the handle hole: body slab + fat handle disk + table */
+      g.x = randIn(Math.max(0.5 * W, 1.9 * D + m), W - m - D - 8);
+      g.y = randIn(D + m + 4, H - m - gh - D - 12);
+      shapes.push({ t: 'disk', x: g.x, y: g.y, r: D + 4 });
+      var bodyR = g.x - 0.3 * D;
+      var bodyW = Math.min(1.7 * D, bodyR - m);
+      var bodyT = Math.max(m, g.y - 1.18 * D);
+      var bodyB = Math.min(H - m - gh + 2, g.y + 1.18 * D);
+      shapes.push({ t: 'rect', x: bodyR - bodyW, y: bodyT, w: bodyW, h: bodyB - bodyT, r: 0.12 * D, rot: 0 });
+      gy = Math.min(H - m - gh, Math.max(bodyB - 2, g.y + D + 6));
+      var gx0 = Math.max(m, bodyR - bodyW - 0.25 * D);
+      shapes.push({ t: 'rect', x: gx0, y: gy, w: Math.min(W - m, g.x + 1.45 * D) - gx0, h: gh, r: 4, rot: 0 });
+    } else if (vocab === 'arch') {
+      /* a pierced monolith standing on two stub legs on a ground line */
+      var legLen = rand(0.08, 0.12) * H;
+      var hw = D + rand(22, 30), hh = D + rand(14, 22);
+      g.x = randIn(hw + m + 2, W - m - hw - 2);
+      g.y = randIn(hh + m + 2, H - m - gh - legLen - hh - 4);
+      shapes.push({ t: 'rect', x: g.x - hw, y: g.y - hh, w: 2 * hw, h: 2 * hh, r: 0.4 * D, rot: rand(-0.04, 0.04) });
+      var lw = 0.32 * D, lx = D * rand(0.5, 0.68);
+      var ly = g.y + hh - 8, lh = legLen + 14;
+      shapes.push({ t: 'rect', x: g.x - lx - lw / 2, y: ly, w: lw, h: lh, r: 3, rot: 0 });
+      shapes.push({ t: 'rect', x: g.x + lx - lw / 2, y: ly, w: lw, h: lh, r: 3, rot: 0 });
+      shapes.push({ t: 'rect', x: m, y: g.y + hh + legLen, w: W - 2 * m, h: gh, r: 4, rot: 0 });
+    } else if (vocab === 'ring') {
+      /* two interlocking thick arcs (overlapping half-rings of unequal
+         girth) close around the gap; a pebble keeps them company */
+      g.x = randIn(D + m + 16, W - m - D - 16);
+      g.y = randIn(D + m + 10, H - m - D - 16);
+      var phi = rand(0, 6.283);
+      shapes.push({ t: 'arc', x: g.x, y: g.y, ri: Math.max(6, Math.min(0.8 * Rmin, Rmin - 3)), ro: D + 4, a0: phi - 0.22, a1: phi + Math.PI + 0.26 });
+      shapes.push({ t: 'arc', x: g.x, y: g.y, ri: Math.max(5, Math.min(0.62 * Rmin, Rmin - 4)), ro: D + 14, a0: phi + Math.PI - 0.22, a1: phi + 2 * Math.PI + 0.26 });
+      var pd = rand(0, 6.283), pr = 0.2 * D;
+      var px = g.x + Math.cos(pd) * 1.55 * D, py = g.y + Math.sin(pd) * 1.55 * D;
+      if (px > m + pr && px < W - m - pr && py > m + pr && py < H - m - pr) {
+        shapes.push({ t: 'disk', x: px, y: py, r: pr });
+      }
+    } else {
+      /* two slabs leaning into each other over a ground bar; the gap
+         is the sliver of light trapped between them */
+      g.x = randIn(1.1 * D + m, W - m - 1.1 * D);
+      g.y = randIn(1.32 * D + m, H - m - gh - 1.25 * D);
+      ux = Math.cos(rot); uy = Math.sin(rot); /* ⊥ of the sliver's long axis */
+      for (i = -1; i <= 1; i += 2) {
+        lean = rot + i * rand(0.05, 0.12);
+        cxx = g.x + ux * 0.45 * D * i;
+        cyy = g.y + uy * 0.45 * D * i;
+        shapes.push({ t: 'rect', x: cxx - 0.575 * D, y: cyy - 1.3 * D, w: 1.15 * D, h: 2.6 * D, r: 0.06 * D, rot: lean });
+      }
+      gy = Math.min(H - m - gh, g.y + 1.18 * D);
+      var gw = (W - 2 * m) * rand(0.8, 0.95);
+      shapes.push({ t: 'rect', x: randIn(m, W - m - gw), y: gy, w: gw, h: gh, r: 4, rot: 0 });
+    }
+
+    var moved = movePoly(poly, scale, g.x, g.y);
+    return { g: g, D: D, poly: moved, truth: resampleClosed(moved, TRUTH_SAMPLES), shapes: shapes };
+  }
+
+  /* ---- painting (canvas bg stays clear so the CSS dot-grid shows;
+          the punched gap is literally paper) ---- */
+  function rrPath(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function fillShape(s) {
+    ctx.beginPath();
+    if (s.t === 'disk') {
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    } else if (s.t === 'arc') {
+      ctx.arc(s.x, s.y, s.ro, s.a0, s.a1);
+      ctx.arc(s.x, s.y, s.ri, s.a1, s.a0, true);
+      ctx.closePath();
+    } else if (s.rot) {
+      ctx.save();
+      ctx.translate(s.x + s.w / 2, s.y + s.h / 2);
+      ctx.rotate(s.rot);
+      rrPath(-s.w / 2, -s.h / 2, s.w, s.h, s.r);
+      ctx.fill();
+      ctx.restore();
+      return;
+    } else {
+      rrPath(s.x, s.y, s.w, s.h, s.r);
+    }
+    ctx.fill();
+  }
+
+  function pathPoly(pts) {
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+  }
+
+  function strokePolyline(pts, style, width) {
+    if (pts.length < 2) return;
+    ctx.strokeStyle = style;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (var i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.stroke();
+  }
+
+  function pulseAlpha(t) {
+    if (REDUCED_MOTION) return 0.35; /* steady wash, same duration */
+    var s = Math.sin(Math.PI * t / (PULSE_MS / 2));
+    return 0.45 * s * s; /* two soft breaths over PULSE_MS */
+  }
+
+  function draw() {
+    var c = inks();
+    ctx.clearRect(0, 0, W, H);
+    if (!item) return;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    /* solid silhouettes… */
+    ctx.fillStyle = c.ink;
+    for (var i = 0; i < item.shapes.length; i++) fillShape(item.shapes[i]);
+    /* …with the negative space punched out to bare paper */
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.beginPath();
+    pathPoly(item.poly);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+
+    /* breathing at item start / steady wash on reveal */
+    var washA = 0;
+    if (pulsing) {
+      var pt = performance.now() - pulsing.start;
+      washA = pt >= PULSE_MS ? 0 : pulseAlpha(pt);
+    }
+    if (revealing) washA = 0.3;
+    if (washA > 0) {
+      ctx.save();
+      ctx.globalAlpha = washA;
+      ctx.fillStyle = c.accent;
+      ctx.beginPath();
+      pathPoly(item.poly);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    /* the player's strokes: paper halo so ink stays visible on ink */
+    var all = strokes.slice();
+    if (drawingNow && cur.length > 1) all.push(cur);
+    for (i = 0; i < all.length; i++) {
+      strokePolyline(all[i], c.card, 5.5);
+      strokePolyline(all[i], c.ink, 2.4);
+    }
+
+    if (revealing) {
+      /* the true boundary over the wash, their strokes kept visible */
+      ctx.save();
+      ctx.strokeStyle = c.card;
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      pathPoly(item.poly);
+      ctx.stroke();
+      ctx.strokeStyle = c.accent;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      pathPoly(item.poly);
+      ctx.stroke();
+      ctx.restore();
+      /* item score flashed at the gap */
+      var label = String(revealing.score);
+      var tx = Math.max(26, Math.min(W - 26, item.g.x));
+      var ty = Math.max(24, Math.min(H - 12, item.g.y));
+      /* ≥19px bold = WCAG "large text", so the accent-on-card label
+         clears AA in the light theme too (sky/card is 3.18:1) */
+      ctx.font = '900 19px ui-monospace, Menlo, Consolas, monospace';
+      ctx.textAlign = 'center';
+      var bw = ctx.measureText(label).width + 18;
+      ctx.save();
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = c.card;
+      ctx.fillRect(tx - bw / 2, ty - 17, bw, 26);
+      ctx.restore();
+      ctx.fillStyle = c.accent;
+      ctx.fillText(label, tx, ty + 2);
+    }
+  }
+
+  /* ---- the breath: the gap pulses twice, then goes silent ---- */
+  function startPulse() {
+    /* Identity-guarded loop: "clear" and "new round" both restart the
+       breath, and the superseded loop must die instead of double-driving
+       draw() against the new pulse's clock. */
+    var mine = { start: performance.now() };
+    pulsing = mine;
+    hint.textContent = itemLabel() + ' — watch: the trapped space breathes twice…';
+    function tick(now) {
+      if (pulsing !== mine) return; /* cancelled or replaced */
+      if (now - mine.start >= PULSE_MS) {
+        pulsing = null;
+        if (playing && !revealing) {
+          /* name the replay here: a player who missed the two breaths (page
+             still settling, embed dialog animating, looked away) otherwise
+             has no visible way back to "which pocket was it?" */
+          hint.textContent = itemLabel() + ' — trace its outline right on the drawing, then press done ✓. ' +
+            'missed the breath? "clear" replays it, free.';
+        }
+        draw();
+        return;
+      }
+      draw();
+      window.requestAnimationFrame(tick);
+    }
+    window.requestAnimationFrame(tick);
+  }
+
+  /* ---- input: free strokes anywhere, pointerId-guarded ---- */
+  function pointerPos(ev) {
+    var rect = canvas.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  }
+
+  function totalPoints() {
+    var n = 0, i;
+    for (i = 0; i < strokes.length; i++) n += strokes[i].length;
+    return n;
+  }
+
+  function updateControls() {
+    var live = playing && !revealing;
+    btnDone.disabled = !(live && totalPoints() >= MIN_DONE_POINTS);
+    btnClear.disabled = !live;
+  }
+
+  canvas.addEventListener('pointerdown', function (ev) {
+    if (!playing || revealing || !item || drawingNow) return;
+    ev.preventDefault();
+    drawingNow = true;
+    activePtr = ev.pointerId;
+    cur = [pointerPos(ev)];
+    try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
+    draw();
+  });
+
+  canvas.addEventListener('pointermove', function (ev) {
+    if (!drawingNow || ev.pointerId !== activePtr) return;
+    ev.preventDefault();
+    cur.push(pointerPos(ev));
+    draw();
+  });
+
+  function endStroke(ev) {
+    if (!drawingNow || ev.pointerId !== activePtr) return;
+    ev.preventDefault();
+    drawingNow = false;
+    activePtr = null;
+    /* taps shorter than MIN_STROKE_POINTS are accidents — no penalty */
+    if (cur.length >= MIN_STROKE_POINTS) strokes.push(cur);
+    cur = [];
+    updateControls();
+    draw();
+  }
+  canvas.addEventListener('pointerup', endStroke);
+  /* fallback if pointer capture failed and the release lands off-canvas */
+  window.addEventListener('pointerup', endStroke);
+
+  canvas.addEventListener('pointercancel', function () {
+    /* interrupted stroke (system gesture etc.) — dropped, no penalty */
+    if (!drawingNow) return;
+    drawingNow = false;
+    activePtr = null;
+    cur = [];
+    updateControls();
+    draw();
+  });
+
+  /* ---- item flow ---- */
+  function onDone() {
+    if (!playing || revealing || !item) return;
+    /* commit a stroke still under the finger so nothing drawn is lost */
+    if (drawingNow) {
+      drawingNow = false;
+      activePtr = null;
+      if (cur.length >= MIN_STROKE_POINTS) strokes.push(cur);
+      cur = [];
+    }
+    if (totalPoints() < MIN_DONE_POINTS) { updateControls(); draw(); return; }
+    pulsing = null;
+    var sc = gapScore(strokes, item.truth);
+    itemScores.push(sc);
+    revealing = { score: Math.round(sc) };
+    hint.textContent = itemLabel() + ' — ' + revealing.score + '. the wash is the true space.';
+    if (itemScores.length >= ITEMS_PER_ROUND) {
+      /* the round is complete NOW — report before the reveal plays out,
+         so "new round" (or the embed player closing) mid-reveal can
+         never swallow a finished round's result. finishRound() is
+         presentation only; this is the single report site. */
+      roundResult = ArtDaily.report(roundScore(itemScores));
+      hudScore.textContent = String(roundResult.score);
+      hudBest.textContent = roundResult.best === null ? '–' : String(roundResult.best);
+    }
+    updateControls();
+    draw();
+    clearTimeout(revealTimer);
+    revealTimer = setTimeout(nextItem, REVEAL_MS);
+  }
+
+  function onClear() {
+    if (!playing || revealing || !item) return;
+    strokes = [];
+    cur = [];
+    drawingNow = false;
+    activePtr = null;
+    updateControls();
+    startPulse(); /* clearing is free — and replays the breath */
+  }
+
+  function nextItem() {
+    if (itemIdx + 1 >= ITEMS_PER_ROUND) { finishRound(); return; }
+    revealing = null;
+    itemIdx += 1;
+    strokes = [];
+    cur = [];
+    drawingNow = false;
+    item = makeItem(itemIdx);
+    updateControls();
+    draw();
+    startPulse();
+  }
+
+  function newRound() {
+    clearTimeout(revealTimer);
+    round += 1;
+    itemIdx = 0;
+    itemScores = [];
+    strokes = [];
+    cur = [];
+    drawingNow = false;
+    activePtr = null;
+    revealing = null;
+    pulsing = null;
+    roundResult = null;
+    playing = true;
+    item = makeItem(0);
+    hudRound.textContent = String(round);
+    hudScore.textContent = '–';
+    updateControls();
+    draw();
+    startPulse();
+  }
+
+  function finishRound() {
+    /* keep the last reveal on the sheet — right vs theirs stays visible.
+       The score was already reported (and HUD updated) in onDone the
+       moment item 3 was scored; this is presentation only. */
+    playing = false;
+    var res = roundResult;
+    hint.textContent = 'round done — press "new round" to go again.';
+    updateControls();
+    draw();
+    if (res) showToast((res.isNewBest ? 'new best! ' : 'score ') + res.score + ' / 100', res.isNewBest);
+  }
+
+  var toastTimer = null;
+  function showToast(msg, celebrate) {
+    toast.innerHTML = '';
+    var s = document.createElement('span');
+    s.className = celebrate ? 'toast-accent' : '';
+    s.textContent = msg;
+    toast.appendChild(s);
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.hidden = true; }, 2200);
+  }
+
+  /* ---- chrome wiring ---- */
+  btnDone.addEventListener('click', onDone);
+  btnClear.addEventListener('click', onClear);
+  document.getElementById('btnRound').addEventListener('click', newRound);
+
+  var btnHow = document.getElementById('btnHow');
+  var howTo = document.getElementById('howTo');
+  btnHow.addEventListener('click', function () {
+    howTo.hidden = !howTo.hidden;
+    btnHow.setAttribute('aria-expanded', String(!howTo.hidden));
+  });
+
+  ArtDaily.onTheme(draw);
+
+  /* On resize the sheet scales uniformly (H tracks W), so the whole
+     composition — silhouettes, gap, truth samples and the player's
+     strokes — can just be multiplied through. Rebuilding the item
+     instead would throw away a trace in progress on every phone
+     rotation, and scoring is scale-relative (chamfer / bounding
+     diagonal) so a scaled trace scores exactly the same. */
+  function scalePts(pts, f) {
+    for (var i = 0; i < pts.length; i++) { pts[i].x *= f; pts[i].y *= f; }
+  }
+
+  function scaleShape(s, f) {
+    s.x *= f; s.y *= f;
+    if (s.r !== undefined) s.r *= f;
+    if (s.w !== undefined) s.w *= f;
+    if (s.h !== undefined) s.h *= f;
+    if (s.ri !== undefined) s.ri *= f;
+    if (s.ro !== undefined) s.ro *= f;
+    /* a0/a1/rot are angles — invariant under a uniform scale */
+  }
+
+  window.addEventListener('resize', function () {
+    var oldW = W;
+    fitCanvas();
+    if (Math.abs(W - oldW) < 4) { draw(); return; } /* mobile URL-bar jitter */
+    var f = oldW > 0 ? W / oldW : 1;
+    if (f !== 1 && item) {
+      scalePts(item.poly, f);
+      scalePts(item.truth, f);
+      for (var i = 0; i < item.shapes.length; i++) scaleShape(item.shapes[i], f);
+      item.g.x *= f; item.g.y *= f;
+      item.D *= f;
+      for (i = 0; i < strokes.length; i++) scalePts(strokes[i], f);
+      scalePts(cur, f);
+    }
+    draw();
+  });
+
+  /* ---- boot ---- */
+  fitCanvas();
+  var best = ArtDaily.best();
+  hudBest.textContent = best === null ? '–' : String(best);
+  newRound();
+})();
