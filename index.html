@@ -43,6 +43,7 @@
           <div class="hud-stat"><dt>round</dt><dd id="hudRound">–</dd></div>
           <div class="hud-stat"><dt>score</dt><dd id="hudScore">–</dd></div>
           <div class="hud-stat"><dt>best</dt><dd id="hudBest">–</dd></div>
+                <div class="hud-stat hud-input"><dd id="inputMode" hidden></dd></div>
         </dl>
       </div>
 
@@ -53,6 +54,8 @@
         <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
         <div class="gap-controls">
           <button class="btn btn-primary" id="btnDone" disabled>done ✓</button>
+          <button class="btn" id="btnUndo" disabled>undo <span aria-hidden="true">↶</span></button>
+          <button class="btn" id="btnAgain">show again</button>
           <button class="btn" id="btnClear">clear</button>
         </div>
       </div>
@@ -63,9 +66,10 @@
       </div>
       <div class="howto" id="howTo" hidden>
         <p class="howto-cmd" aria-hidden="true"><span class="prompt">$</span> man negative-space</p>
-        <p>Each picture traps one pocket of paper between its shapes. It breathes twice in blue, then hides — trace its outline right on top of the picture and press done ✓ (clear wipes your strokes and replays the breath, free).</p>
-        <p>Scoring compares your line with the true edge of the space both ways, so close <em>and</em> complete beats fast. Three spaces per round, slimmer each time.</p>
-        <p>Studio tip: name nothing — if you catch yourself thinking “mug”, squint until it is just shapes and holes again.</p>
+        <p>Each picture traps one pocket of paper between its shapes — that pocket is the negative space. It breathes twice, then goes quiet: trace its outline right on top of the picture and press done ✓. “show again” replays the breath without touching your trace, “undo” drops your last stroke, “clear” wipes them all.</p>
+        <p>Lifting is free. Pick the line up near where you put it down and the drill reads the pieces as one line, so a short-throw trackpad or a small phone screen costs you nothing.</p>
+        <p>Scoring compares your line with the true edge of the space both ways, so close <em>and</em> complete beats fast. The tolerance has a pixel floor and is eased for pen, mouse or finger — the HUD says which — so a small screen is not a stricter drill. Three spaces per round, slimmer each time; the first one of a fresh round stays tinted while you trace.</p>
+        <p>Studio tip: name nothing. If you catch yourself thinking “mug”, half-close your eyes until the detail drops away and the picture is only dark shapes and light holes again.</p>
       </div>
 
       <noscript><p class="hint">This drill needs JavaScript — nothing else, no trackers, no accounts.</p></noscript>

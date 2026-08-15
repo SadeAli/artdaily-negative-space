@@ -10,7 +10,11 @@
    measured point→path and combined by the WORSE direction so
    neither scribbling the gap full nor tracing half of it pays —
    the pure functions sit at the top, unit-testable without a
-   canvas. Round = mean of 3 items, slimmer gaps later.
+   canvas. The chamfer that scores zero has a pixel floor and a
+   per-mode hand allowance (ArtDaily.ease), the gap's narrow side
+   has a pixel floor of its own, and a short lift is bridged, so a
+   trackpad's four swipes read as one line. Round = mean of 3
+   items, slimmer gaps later; the first of a round stays tinted.
    ============================================================ */
 (function () {
   'use strict';
@@ -21,12 +25,20 @@
   var TRUTH_SAMPLES = 220;   /* dense, evenly spaced boundary samples */
   var MIN_DONE_POINTS = 20;  /* "done ✓" enables at this many points */
   var MIN_STROKE_POINTS = 3; /* shorter = accidental tap, ignored */
+  var MIN_STROKE_PX = 8;     /* …unless it covered real ground        */
   var MAX_SCORED_POINTS = 600;
   var FALLOFF = 0.09;        /* chamfer / diag that scores zero */
+  var FLOOR_PX = 12;         /* …but never a tighter window than this */
+  var HAND_SLOP_PX = 6;      /* wobble the hardware adds, not the eye  */
+  var BRIDGE_FRAC = 0.06;    /* lift shorter than this (of the gap's   */
+  var BRIDGE_FLOOR_PX = 12;  /*   diagonal) reads as one line          */
+  var MIN_GAP_PX = 30;       /* a gap narrower than the finger tracing
+                                it is not a drill, it is a dare       */
+  var PULSE_MS = 1200;       /* two breaths of the gap wash */
+  var PULSE_DELAY_MS = 420;  /* …after the sheet has actually settled  */
+  var REVEAL_MS = 1700;
   var NOISE_FLOOR = 0.004;   /* sampling-noise allowance so a dead-on
                                 trace can genuinely reach 100 */
-  var PULSE_MS = 1200;       /* two breaths of the gap wash */
-  var REVEAL_MS = 1700;
 
   /* ============================================================
      Pure scoring — geometry in, 0–100 out. No canvas, no DOM.
@@ -43,6 +55,32 @@
       if (p.y > maxY) maxY = p.y;
     }
     return Math.hypot(maxX - minX, maxY - minY);
+  }
+
+  function pathLength(pts) {
+    var L = 0, i;
+    for (i = 1; i < pts.length; i++) L += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    return L;
+  }
+
+  /* A tap is a tap by either measure: too few samples AND too little
+     ink. Sample count alone would drop a fast two-sample drag, which is
+     exactly what a device with a slow event rate produces. */
+  function isRealStroke(pts) {
+    return pts.length >= MIN_STROKE_POINTS || (pts.length >= 2 && pathLength(pts) >= MIN_STROKE_PX);
+  }
+
+  /* The gap's narrow dimension — what the tracing finger has to fit in. */
+  function bboxMinSide(pts) {
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, i, p;
+    for (i = 0; i < pts.length; i++) {
+      p = pts[i];
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return Math.min(maxX - minX, maxY - minY);
   }
 
   function flattenStrokes(strokes) {
@@ -100,6 +138,29 @@
     return out;
   }
 
+  /* A trackpad physically cannot pull a long loop in one throw, so the
+     honest trace arrives as four swipes with 10px repositioning gaps —
+     and the truth samples opposite each gap used to set the whole score.
+     Consecutive strokes whose lift is shorter than maxGap are joined
+     into one polyline for the truth→ink direction only. A genuinely
+     skipped section is far longer than maxGap and is still charged. */
+  function bridgeStrokes(strokes, maxGap) {
+    if (!(maxGap > 0)) return strokes;
+    var out = [], cur = null, i, k, st, tail;
+    for (i = 0; i < strokes.length; i++) {
+      st = strokes[i];
+      if (!st.length) continue;
+      if (cur && Math.hypot(st[0].x - tail.x, st[0].y - tail.y) <= maxGap) {
+        for (k = 0; k < st.length; k++) cur.push(st[k]);
+      } else {
+        cur = st.slice();
+        out.push(cur);
+      }
+      tail = cur[cur.length - 1];
+    }
+    return out;
+  }
+
   /* Symmetric chamfer: theirs → truth punishes stray marks, truth →
      theirs punishes missing sections — combined by taking the WORSE
      direction. Averaging the two would half-forgive both classic
@@ -110,26 +171,39 @@
      Nearest is measured point→opposite *path* (segments, not samples)
      so a trace scores on accuracy, not on how many pointermove events
      the player's device happened to emit. */
-  function chamferStrokes(strokes, truthPts) {
+  function chamferStrokes(strokes, truthPts, bridgeGap) {
     var pPts = decimate(flattenStrokes(strokes), MAX_SCORED_POINTS);
     if (!pPts.length || truthPts.length < 2) return Infinity;
+    var joined = bridgeStrokes(strokes, bridgeGap);
     var sumA = 0, sumB = 0, i;
     for (i = 0; i < pPts.length; i++) sumA += distToClosedPath(pPts[i], truthPts);
-    for (i = 0; i < truthPts.length; i++) sumB += distToStrokes(truthPts[i], strokes);
+    for (i = 0; i < truthPts.length; i++) sumB += distToStrokes(truthPts[i], joined);
     return Math.max(sumA / pPts.length, sumB / truthPts.length);
   }
 
-  /* Chamfer normalized by the gap's bounding diagonal (no translation
-     forgiveness — the gap has a place); 9% of the diagonal scores 0.
-     Takes the stroke ARRAY, not a flat point list. */
-  function gapScore(strokes, truthPts) {
+  /* The mean chamfer at which the item scores zero, in px: 9% of the
+     gap's bounding diagonal, floored in pixels so a 330px phone sheet
+     is not judged twice as strictly as a 690px desktop one for the same
+     drill, plus the hand allowance for whatever is doing the drawing.
+     Both pixel terms arrive already eased by the caller. */
+  function gapZeroPx(diag, floorPx, slopPx) {
+    var f = typeof floorPx === 'number' && isFinite(floorPx) ? floorPx : 0;
+    var s = typeof slopPx === 'number' && isFinite(slopPx) ? slopPx : 0;
+    return Math.max(FALLOFF * diag, f) + s;
+  }
+
+  /* No translation forgiveness — the gap has a place. Takes the stroke
+     ARRAY, not a flat point list. */
+  function gapScore(strokes, truthPts, floorPx, slopPx, bridgeGap) {
     if (!strokes || !strokes.length || !truthPts || truthPts.length < 2) return 0;
     var diag = bboxDiag(truthPts);
-    if (diag <= 0) return 0;
-    var d = chamferStrokes(strokes, truthPts) / diag;
+    if (!(diag > 0)) return 0;
+    var d = chamferStrokes(strokes, truthPts, bridgeGap);
     if (!isFinite(d)) return 0;
-    d = Math.max(0, d - NOISE_FLOOR);
-    return 100 * clamp01(1 - d / FALLOFF);
+    d = Math.max(0, d - NOISE_FLOOR * diag);
+    var zero = gapZeroPx(diag, floorPx, slopPx);
+    if (!(zero > 0)) return 0;
+    return 100 * clamp01(1 - d / zero);
   }
 
   function roundScore(scores) {
@@ -207,9 +281,20 @@
   var hudScore = document.getElementById('hudScore');
   var hudBest = document.getElementById('hudBest');
   var btnDone = document.getElementById('btnDone');
+  var btnUndo = document.getElementById('btnUndo');
+  var btnAgain = document.getElementById('btnAgain');
   var btnClear = document.getElementById('btnClear');
 
   ArtDaily.init({ slug: SLUG });
+
+  /* ---- per-hardware tolerance (the HUD says which mode it eased for) ---- */
+  function floorPx() { return ArtDaily.ease(FLOOR_PX); }
+  function slopPx() { return ArtDaily.ease(HAND_SLOP_PX); }
+  function bridgePx(diag) { return Math.max(BRIDGE_FRAC * diag, ArtDaily.ease(BRIDGE_FLOOR_PX)); }
+  /* startRadius, not ease: this is "can the instrument fit inside the
+     shape", which is the pen tablet's and the fingertip's problem, not
+     the mouse's. */
+  function minGapPx() { return ArtDaily.startRadius(MIN_GAP_PX); }
 
   var REDUCED_MOTION = false;
   try { REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
@@ -225,12 +310,17 @@
     };
   }
 
-  /* ---- crisp canvas at any devicePixelRatio; height tracks width ---- */
-  var W = 0, H = 0;
+  /* ---- crisp canvas at any devicePixelRatio; height tracks width ----
+     A phone gets a taller sheet: the whole drill is one small shape and
+     0.62 left it 205px tall. The ratio is decided once, at boot, so a
+     resize stays a uniform rescale (rotating a phone must not stretch a
+     trace in progress). */
+  var W = 0, H = 0, ASPECT = 0.62;
   function fitCanvas() {
     var rect = canvas.getBoundingClientRect();
     W = Math.max(1, Math.round(rect.width));
-    H = Math.round(W * 0.62);
+    if (!ASPECT) ASPECT = 0.62;
+    H = Math.round(W * ASPECT);
     var dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
@@ -240,12 +330,13 @@
 
   /* ---- round state ---- */
   var round = 0, itemIdx = 0, itemScores = [], item = null, playing = false;
-  var strokes = [], cur = [], drawingNow = false, activePtr = null;
+  var strokes = [], cur = [], drawingNow = false, activePtr = null, activeType = '';
   var revealing = null, revealTimer = null, pulsing = null, roundResult = null;
 
   function rand(lo, hi) { return lo + Math.random() * (hi - lo); }
   function randIn(lo, hi) { return hi <= lo ? (lo + hi) / 2 : rand(lo, hi); }
   function itemLabel() { return 'space ' + (itemIdx + 1) + ' of ' + ITEMS_PER_ROUND; }
+  function trainingWheels() { return round === 1 && itemIdx === 0 && playing && !revealing; }
 
   /* ---- composition builders: gap first, silhouettes around it ----
      Every silhouette set union-covers a disk of radius D around the
@@ -276,6 +367,14 @@
     var rad = polyRadius(poly);
     var maxRc = 0.42 * H - pad;
     var scale = rad.max > maxRc ? maxRc / rad.max : 1;
+    /* Floor the gap's NARROW side in absolute pixels. Item 3's sliver
+       came out ~26px wide on a phone — narrower than the fingertip sent
+       to trace it, which is not a hard drill, it is an impossible one.
+       Grown only as far as the sheet allows. */
+    var narrow = bboxMinSide(poly) * scale, want = minGapPx();
+    if (narrow > 0 && narrow < want && maxRc > 0 && rad.max > 0) {
+      scale = Math.min(scale * (want / narrow), maxRc / rad.max);
+    }
     var Rc = rad.max * scale;       /* outermost gap radius */
     var Rmin = rad.min * scale;     /* innermost gap radius */
     var D = Rc + pad;               /* silhouettes must cover this disk */
@@ -419,8 +518,12 @@
     var washA = 0;
     if (pulsing) {
       var pt = performance.now() - pulsing.start;
-      washA = pt >= PULSE_MS ? 0 : pulseAlpha(pt);
+      washA = (pt < 0 || pt >= PULSE_MS) ? 0 : pulseAlpha(pt); /* pt<0 = the pre-breath beat */
     }
+    /* Training wheels, first item of the first round only: the space
+       stays faintly tinted for the whole trace. The hint says so, and
+       item 2 takes it away. */
+    if (trainingWheels()) washA = Math.max(washA, 0.13);
     if (revealing) washA = 0.3;
     if (washA > 0) {
       ctx.save();
@@ -475,10 +578,14 @@
 
   /* ---- the breath: the gap pulses twice, then goes silent ---- */
   function startPulse() {
-    /* Identity-guarded loop: "clear" and "new round" both restart the
-       breath, and the superseded loop must die instead of double-driving
-       draw() against the new pulse's clock. */
-    var mine = { start: performance.now() };
+    /* Identity-guarded loop: "show again" and "new round" both restart
+       the breath, and the superseded loop must die instead of
+       double-driving draw() against the new pulse's clock.
+       The breath starts a beat AFTER the sheet exists: newRound() fires
+       straight out of boot, and inside the embed dialog (or on a phone
+       still settling its address bar) the whole teaching moment used to
+       play before anything was on screen. */
+    var mine = { start: performance.now() + PULSE_DELAY_MS };
     pulsing = mine;
     hint.textContent = itemLabel() + ' — watch: the trapped space breathes twice…';
     function tick(now) {
@@ -486,11 +593,12 @@
       if (now - mine.start >= PULSE_MS) {
         pulsing = null;
         if (playing && !revealing) {
-          /* name the replay here: a player who missed the two breaths (page
-             still settling, embed dialog animating, looked away) otherwise
-             has no visible way back to "which pocket was it?" */
+          /* name the replay here: a player who missed the two breaths
+             otherwise has no visible way back to "which pocket was it?" */
           hint.textContent = itemLabel() + ' — trace its outline right on the drawing, then press done ✓. ' +
-            'missed the breath? "clear" replays it, free.';
+            (trainingWheels()
+              ? 'first one is on easy: this space stays tinted while you trace.'
+              : 'lift and carry on as often as you need; "show again" replays the breath, free.');
         }
         draw();
         return;
@@ -507,6 +615,28 @@
     return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
   }
 
+  /* Keep a fast nib's real fidelity instead of the dispatch rate. */
+  function pushSamples(ev, arr) {
+    var list = null;
+    try { list = ev.getCoalescedEvents ? ev.getCoalescedEvents() : null; } catch (e) { list = null; }
+    if (list && list.length) {
+      for (var i = 0; i < list.length; i++) arr.push(pointerPos(list[i]));
+      return;
+    }
+    arr.push(pointerPos(ev));
+  }
+
+  /* Palm rejection: pointerId guarding only rejected the SECOND contact,
+     so on a tablet the palm claimed the trace and the pen drew nothing.
+     A pen takes the stroke over (discarding the palm's drift) and a
+     touch is ignored for a beat after any pen event. */
+  var penAt = -Infinity, PEN_GUARD_MS = 900;
+  function claimAllowed(ev) {
+    if (ev.pointerType === 'pen') { penAt = performance.now(); return true; }
+    if (ev.pointerType === 'touch' && performance.now() - penAt < PEN_GUARD_MS) return false;
+    return true;
+  }
+
   function totalPoints() {
     var n = 0, i;
     for (i = 0; i < strokes.length; i++) n += strokes[i].length;
@@ -516,14 +646,22 @@
   function updateControls() {
     var live = playing && !revealing;
     btnDone.disabled = !(live && totalPoints() >= MIN_DONE_POINTS);
+    btnUndo.disabled = !(live && strokes.length > 0);
+    btnAgain.disabled = !live;
     btnClear.disabled = !live;
   }
 
   canvas.addEventListener('pointerdown', function (ev) {
-    if (!playing || revealing || !item || drawingNow) return;
+    if (!playing || revealing || !item) return;
+    if (!claimAllowed(ev)) return;
+    if (drawingNow) {
+      if (ev.pointerType !== 'pen' || activeType === 'pen') return;
+      cur = []; /* the palm's drift is not the player's line */
+    }
     ev.preventDefault();
     drawingNow = true;
     activePtr = ev.pointerId;
+    activeType = ev.pointerType || '';
     cur = [pointerPos(ev)];
     try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
     draw();
@@ -532,7 +670,7 @@
   canvas.addEventListener('pointermove', function (ev) {
     if (!drawingNow || ev.pointerId !== activePtr) return;
     ev.preventDefault();
-    cur.push(pointerPos(ev));
+    pushSamples(ev, cur);
     draw();
   });
 
@@ -541,9 +679,13 @@
     ev.preventDefault();
     drawingNow = false;
     activePtr = null;
-    /* taps shorter than MIN_STROKE_POINTS are accidents — no penalty */
-    if (cur.length >= MIN_STROKE_POINTS) strokes.push(cur);
+    activeType = '';
+    /* a tap is an accident — dropped, no penalty (isRealStroke) */
+    if (isRealStroke(cur)) strokes.push(cur);
     cur = [];
+    if (playing && !revealing && strokes.length === 1) {
+      hint.textContent = itemLabel() + ' — lifting is free: pick the line up where you left it and carry on.';
+    }
     updateControls();
     draw();
   }
@@ -551,15 +693,19 @@
   /* fallback if pointer capture failed and the release lands off-canvas */
   window.addEventListener('pointerup', endStroke);
 
-  canvas.addEventListener('pointercancel', function () {
+  function cancelStroke(ev) {
     /* interrupted stroke (system gesture etc.) — dropped, no penalty */
     if (!drawingNow) return;
+    if (ev && ev.pointerId !== undefined && ev.pointerId !== activePtr) return;
     drawingNow = false;
     activePtr = null;
+    activeType = '';
     cur = [];
     updateControls();
     draw();
-  });
+  }
+  canvas.addEventListener('pointercancel', cancelStroke);
+  window.addEventListener('pointercancel', cancelStroke);
 
   /* ---- item flow ---- */
   function onDone() {
@@ -568,15 +714,15 @@
     if (drawingNow) {
       drawingNow = false;
       activePtr = null;
-      if (cur.length >= MIN_STROKE_POINTS) strokes.push(cur);
+      if (isRealStroke(cur)) strokes.push(cur);
       cur = [];
     }
     if (totalPoints() < MIN_DONE_POINTS) { updateControls(); draw(); return; }
     pulsing = null;
-    var sc = gapScore(strokes, item.truth);
+    var sc = gapScore(strokes, item.truth, floorPx(), slopPx(), bridgePx(bboxDiag(item.truth)));
     itemScores.push(sc);
     revealing = { score: Math.round(sc) };
-    hint.textContent = itemLabel() + ' — ' + revealing.score + '. the wash is the true space.';
+    hint.textContent = itemLabel() + ' — ' + revealing.score + '. the tinted shape is the true space; the coloured outline is its real edge.';
     if (itemScores.length >= ITEMS_PER_ROUND) {
       /* the round is complete NOW — report before the reveal plays out,
          so "new round" (or the embed player closing) mid-reveal can
@@ -592,14 +738,31 @@
     revealTimer = setTimeout(nextItem, REVEAL_MS);
   }
 
+  /* Undo and "show it again" used to be the same destructive button:
+     the only way to re-see the space was to throw your trace away. */
+  function onUndo() {
+    if (!playing || revealing || !item || !strokes.length) return;
+    strokes.pop();
+    hint.textContent = itemLabel() + ' — last stroke removed.';
+    updateControls();
+    draw();
+  }
+
+  function onAgain() {
+    if (!playing || revealing || !item) return;
+    startPulse(); /* free, and your trace stays exactly where it is */
+  }
+
   function onClear() {
     if (!playing || revealing || !item) return;
     strokes = [];
     cur = [];
     drawingNow = false;
     activePtr = null;
+    activeType = '';
+    hint.textContent = itemLabel() + ' — cleared. “show again” replays the breath, free.';
     updateControls();
-    startPulse(); /* clearing is free — and replays the breath */
+    draw();
   }
 
   function nextItem() {
@@ -662,6 +825,8 @@
 
   /* ---- chrome wiring ---- */
   btnDone.addEventListener('click', onDone);
+  btnUndo.addEventListener('click', onUndo);
+  btnAgain.addEventListener('click', onAgain);
   btnClear.addEventListener('click', onClear);
   document.getElementById('btnRound').addEventListener('click', newRound);
 
@@ -673,6 +838,10 @@
   });
 
   ArtDaily.onTheme(draw);
+
+  /* Hardware swapped mid-session: tolerance and bridging are read at
+     scoring time, so only the sheet needs repainting. */
+  ArtDaily.onInput(function () { updateControls(); draw(); });
 
   /* On resize the sheet scales uniformly (H tracks W), so the whole
      composition — silhouettes, gap, truth samples and the player's
@@ -712,6 +881,9 @@
   });
 
   /* ---- boot ---- */
+  /* Ratio decided once: a phone gets a taller sheet, and a later resize
+     stays a pure rescale of everything already drawn. */
+  try { ASPECT = canvas.getBoundingClientRect().width < 520 ? 0.78 : 0.62; } catch (e) { ASPECT = 0.62; }
   fitCanvas();
   var best = ArtDaily.best();
   hudBest.textContent = best === null ? '–' : String(best);
