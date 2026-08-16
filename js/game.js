@@ -970,6 +970,13 @@
 
   function newRound() {
     clearTimeout(revealTimer);
+    /* A round whose third item is scored but still sitting on its 1.7s
+       reveal was already banked at that score (onDone reports on the
+       spot) — but finishRound() never ran, so the round-end coaching and
+       the "new best!" toast were simply lost to an impatient press. Close
+       it out on screen first, exactly as the sibling drills do; report()
+       has already happened, so this cannot double-count. */
+    if (playing && roundResult) finishRound();
     round += 1;
     itemIdx = 0;
     itemScores = [];
