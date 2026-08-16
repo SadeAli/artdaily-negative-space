@@ -265,30 +265,85 @@
     return out;
   }
 
-  /* The delta, in words. A number on its own teaches nothing: the two
-     chamfer directions are two different mistakes and the player has to
-     be told which one they made before they can fix it. */
-  function gapVerdict(det) {
-    if (!det || !isFinite(det.worst) || !(det.zero > 0)) {
-      return 'nothing to compare — trace right round the trapped paper.';
-    }
-    if (det.score >= 85) return 'right on the edge — you read the space, not the objects.';
-    var missed = det.truth > det.ink * 1.25;
-    var strayed = det.ink > det.truth * 1.25;
-    if (missed) {
-      return det.missRuns.length
-        ? 'you left part of the edge untraced — the thick stretches are where your line never went.'
-        : 'you traced most of it but stopped short — go the whole way round.';
-    }
-    if (strayed) return 'your line drifted off the space — follow where the paper meets the black.';
+  /* How much worse one chamfer direction has to be than the other before
+     it names the mistake; the score at which there is no mistake left to
+     name; and the score below which "the right shape, misplaced" stops
+     being an honest reading of what happened. */
+  var DIR_RATIO = 1.25;
+  var CLEAN_SCORE = 85;
+  var LOST_SCORE = 25;
+
+  /* WHICH of the five things happened, decided in exactly one place.
+     gapVerdict() turns a state into the sentence the player reads and
+     roundCoach() counts the states across the round, so the line that
+     closes a round can never contradict the three that led up to it —
+     which is not hypothetical: a trace of the right shape sitting a
+     uniform 22px outside the edge is neither "missed" nor "strayed" (both
+     chamfer directions are equal), so a round of three of them counted
+     zero of everything and closed on "no one habit stood out" while each
+     item had just said "the right shape, sitting off the edge". */
+  function gapKind(det) {
+    if (!det || !isFinite(det.worst) || !(det.zero > 0)) return 'none';
+    if (det.score >= CLEAN_SCORE) return 'clean';
+    if (det.truth > det.ink * DIR_RATIO) return 'missed';
+    if (det.ink > det.truth * DIR_RATIO) return 'strayed';
     /* Both directions equally bad AND both large is not "the right shape
        slightly misplaced" — a scribble balled up inside the gap lands
        here, and telling that player their shape was right is a lie the
        score is already contradicting. */
-    if (det.score < 25) {
-      return 'that is not the edge yet — trace where the paper meets the black, right the way round.';
+    if (det.score < LOST_SCORE) return 'lost';
+    return 'offset';
+  }
+
+  var GAP_WORDS = {
+    none: 'nothing to compare — trace right round the trapped paper.',
+    clean: 'right on the edge — you read the space, not the objects.',
+    strayed: 'your line drifted off the space — follow where the paper meets the black.',
+    lost: 'that is not the edge yet — trace where the paper meets the black, right the way round.',
+    offset: 'the right shape, sitting off the edge — trust the paper, not the objects.'
+  };
+
+  /* The delta, in words. A number on its own teaches nothing: the two
+     chamfer directions are two different mistakes and the player has to
+     be told which one they made before they can fix it. */
+  function gapVerdict(det) {
+    var kind = gapKind(det);
+    if (kind === 'missed') {
+      return (det.missRuns && det.missRuns.length)
+        ? 'you left part of the edge untraced — the thick stretches are where your line never went.'
+        : 'you traced most of it but stopped short — go the whole way round.';
     }
-    return 'the right shape, sitting off the edge — trust the paper, not the objects.';
+    return GAP_WORDS[kind] || GAP_WORDS.none;
+  }
+
+  /* Each item named its own miss and then the round closed on "press new
+     round" — so a player who stops short of the far side of every gap was
+     told so three separate times and never once told it was a habit. One
+     line, naming the pattern across the round. Takes the gapKind() strings. */
+  function roundCoach(kinds) {
+    var n = kinds ? kinds.length : 0, i, k;
+    var clean = 0, missed = 0, strayed = 0, off = 0;
+    if (!n) return 'nothing traced this round.';
+    for (i = 0; i < n; i++) {
+      k = kinds[i];
+      if (k === 'clean') clean += 1;
+      else if (k === 'missed') missed += 1;
+      else if (k === 'strayed') strayed += 1;
+      else if (k === 'lost' || k === 'offset') off += 1;
+    }
+    if (clean === n) {
+      return 'you read the space every time, and the gaps got slimmer as the round went on.';
+    }
+    if (missed >= strayed && missed >= off && missed * 2 >= n) {
+      return 'you kept stopping short of the whole edge — go right the way round, back to where you started.';
+    }
+    if (strayed >= off && strayed * 2 >= n) {
+      return 'your line kept drifting off the space — follow where the paper meets the black, not the object you expect.';
+    }
+    if (off * 2 >= n) {
+      return 'your shapes were close but sat off the edge — put the line exactly where the paper meets the black.';
+    }
+    return 'no one habit stood out — trace where the paper meets the black, right the way round.';
   }
 
   function roundScore(scores) {
@@ -415,6 +470,9 @@
 
   /* ---- round state ---- */
   var round = 0, itemIdx = 0, itemScores = [], item = null, playing = false;
+  /* one gapKind() per scored item — what the round-end coaching is built
+     from (see roundCoach) */
+  var itemKinds = [];
   var strokes = [], cur = [], drawingNow = false, activePtr = null, activeType = '';
   var revealing = null, revealTimer = null, pulsing = null, roundResult = null;
 
@@ -848,6 +906,7 @@
     pulsing = null;
     var det = gapDetail(strokes, item.truth, floorPx(), slopPx(), bridgePx(bboxDiag(item.truth)));
     itemScores.push(det.score);
+    itemKinds.push(gapKind(det));
     revealing = { score: Math.round(det.score), missRuns: det.missRuns };
     /* The verdict is what earns its place every time. The legend only
        teaches once — repeating it on every item pushed the hint to four
@@ -914,6 +973,7 @@
     round += 1;
     itemIdx = 0;
     itemScores = [];
+    itemKinds = [];
     strokes = [];
     cur = [];
     drawingNow = false;
@@ -936,7 +996,9 @@
        moment item 3 was scored; this is presentation only. */
     playing = false;
     var res = roundResult;
-    hint.textContent = 'round done — press "new round" to go again.';
+    /* the round's lesson, not just its exit: three separate verdicts add
+       up to one habit worth naming */
+    hint.textContent = 'round done — ' + roundCoach(itemKinds) + ' press "new round" to go again.';
     updateControls();
     draw();
     if (res) showToast((res.isNewBest ? 'new best! ' : 'score ') + res.score + ' / 100', res.isNewBest);
