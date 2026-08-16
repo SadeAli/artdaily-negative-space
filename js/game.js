@@ -925,6 +925,7 @@
     updateControls();
     draw();
     clearTimeout(revealTimer);
+    revealTimer = null;
     revealTimer = setTimeout(nextItem, REVEAL_MS);
   }
 
@@ -956,6 +957,8 @@
   }
 
   function nextItem() {
+    clearTimeout(revealTimer);
+    revealTimer = null;
     if (itemIdx + 1 >= ITEMS_PER_ROUND) { finishRound(); return; }
     revealing = null;
     itemIdx += 1;
@@ -970,6 +973,7 @@
 
   function newRound() {
     clearTimeout(revealTimer);
+    revealTimer = null;
     /* A round whose third item is scored but still sitting on its 1.7s
        reveal was already banked at that score (onDone reports on the
        spot) — but finishRound() never ran, so the round-end coaching and
@@ -1042,6 +1046,34 @@
   /* Hardware swapped mid-session: tolerance and bridging are read at
      scoring time, so only the sheet needs repainting. */
   ArtDaily.onInput(function () { updateControls(); draw(); });
+
+  /* The page going away takes both of this drill's timed moments with it,
+     in opposite directions.
+
+     setTimeout keeps firing while hidden, so a notification or an app
+     switch during the 1.7s reveal used to advance to the next item behind
+     the player's back — and that reveal is the only place the true edge is
+     drawn over their trace, with the stretches they missed thickened on it.
+     Park the beat; onDone() reports a finished round synchronously the
+     moment item 3 is scored, so a parked beat only ever holds up an ITEM.
+
+     requestAnimationFrame does the opposite: it STOPS while hidden, so a
+     breath interrupted halfway resumed after the deadline had passed, went
+     straight to silent, and left a player who never saw it with no idea
+     which pocket of paper is the gap. Replay it — exactly what the free
+     "show again" button does, and the identity guard in startPulse() kills
+     the superseded loop. */
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      if (revealTimer !== null) { clearTimeout(revealTimer); revealTimer = null; }
+      return;
+    }
+    if (playing && revealing && revealTimer === null) {
+      revealTimer = setTimeout(nextItem, REVEAL_MS);
+      return;
+    }
+    if (playing && !revealing && item && pulsing) startPulse();
+  });
 
   /* On resize the sheet scales uniformly (H tracks W), so the whole
      composition — silhouettes, gap, truth samples and the player's
